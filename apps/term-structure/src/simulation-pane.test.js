@@ -851,6 +851,9 @@ test("shared performance UI reuses paths, inspects and exports; the released app
     assert.equal(chainRequests, 1, "rendering the curve does not restart market loading");
     button("Spot-Vol").click();
     await settle();
+    assert.equal(button("24h Changes").getAttribute("aria-pressed"), "true");
+    button("Scatter").click();
+    await settle();
     assert.equal(root().querySelector('.topBar button[aria-label="Save PNG"]')?.disabled, false);
     assert.equal(root().querySelector('.topBar button[aria-label="Copy image to clipboard"]')?.disabled, false);
     const spotDots = () => [...root().querySelectorAll("#panel-spot-vol svg circle")];
@@ -859,6 +862,11 @@ test("shared performance UI reuses paths, inspects and exports; the released app
     assert.ok(Number(first.getAttribute("cx")) < Number(latest.getAttribute("cx")), "spot price increases to the right");
     assert.ok(Number(first.getAttribute("cy")) > Number(latest.getAttribute("cy")), "implied volatility increases upwards");
     assert.match(latest.textContent, /\$91,500\.00 spot · 63\.0% IV/);
+    const fitLine = root().querySelector("#panel-spot-vol .spotVolFit line");
+    assert.ok(fitLine, "the fit is drawn over the observations");
+    assert.ok(Math.abs(Number(fitLine.getAttribute("y1")) - Number(first.getAttribute("cy"))) < 1e-8);
+    assert.ok(Math.abs(Number(fitLine.getAttribute("y2")) - Number(latest.getAttribute("cy"))) < 1e-8);
+    assert.match(root().querySelector("#panel-spot-vol .spotVolFit text").textContent, /\+10\.92 IV pts per 1% rise in spot/);
     assert.equal(root().querySelectorAll("#panel-spot-vol .spotVolAxes").length, 1);
     const maturity = root().querySelector("#panel-spot-vol .spotVolSeries");
     assert.ok(maturity.contains(first) && maturity.contains(latest));
@@ -964,6 +972,45 @@ test("shared performance UI reuses paths, inspects and exports; the released app
     assert.equal(coneRequests, 0, "asset switching does not load deprecated cone data");
     assert.equal(ivRvRequests, 3, "asset switching loads its own IV/RV history");
     assert.equal(root().querySelector("#panel-simulate"), null, "asset switching cannot expose simulation");
+    app.unmount();
+
+    const spotChartFile = await compile(fileURLToPath(new URL("./components/SpotVolChart.vue", import.meta.url)));
+    const { default: SpotVolChart } = await import(pathToFileURL(spotChartFile).href);
+    const spotExpiries = [expiry, expiry + 86400, expiry + 2 * 86400];
+    const snapshotHistory = [[0.55, 0.46, 0.49], [0.48, 0.5, 0.53], [0.5, 0.55]].flatMap((ivs, i) =>
+      ivs.map((iv, j) => ({ ts: lastBar - i * 3600, spot: 90000 + i * 1000, expiry: spotExpiries[j], iv })),
+    );
+    const spotChartProps = reactive({
+      asset: "BTC", asOf: lastBar, expiries: spotExpiries, history: snapshotHistory, sliceLabel: "ATM", chartStyle: "snapshots",
+    });
+    mount({ render: () => h("div", [h("div", { id: "term-view-actions" }), h(SpotVolChart, spotChartProps)]) });
+    await nextTick();
+    const sticks = [...root().querySelectorAll(".spotVolSnapshot")];
+    assert.equal(sticks.length, 2, "snapshots require both endpoints from the same hour");
+    const [contango, inverted] = sticks;
+    assert.equal(contango.querySelector("line").getAttribute("stroke"), "#666");
+    assert.equal(inverted.querySelector("line").getAttribute("stroke"), "#f1f1f1");
+    const [back, front] = inverted.querySelectorAll("circle");
+    assert.equal(back.getAttribute("fill"), "#838383");
+    assert.equal(front.getAttribute("fill"), "#f1f1f1");
+    assert.ok(+inverted.querySelector("line").getAttribute("y1") > +back.getAttribute("cy"),
+      "the stick includes interior expiries beyond the endpoint dots");
+    spotChartProps.history = [...snapshotHistory, ...snapshotHistory.slice(0, 6).map(point => ({
+      ...point, ts: point.ts - 24 * 3600, spot: point.spot / 0.96, iv: point.iv - 0.06,
+    }))];
+    spotChartProps.chartStyle = "changes";
+    await nextTick();
+    assert.equal(root().querySelectorAll(".spotVolChangeSeries circle").length, 6);
+    const changeFits = [...root().querySelectorAll(".spotVolChangeFits line")];
+    assert.equal(changeFits.length, 3, "each expiry has its own fit");
+    const [zeroY, zeroX] = root().querySelectorAll(".spotVolZero line");
+    const [line] = changeFits;
+    const [x1, x2, y1, y2] = ["x1", "x2", "y1", "y2"].map(attr => Number(line.getAttribute(attr)));
+    const zeroFraction = (Number(zeroX.getAttribute("x1")) - x1) / (x2 - x1);
+    const fitAtZero = y1 + zeroFraction * (y2 - y1);
+    assert.ok(Math.abs(fitAtZero - +zeroY.getAttribute("y1")) < 1e-8, "the fit crosses the zero axes");
+    assert.match(root().querySelector(".spotVolLargestDrop text").textContent, /−4\.0%.*IV \+6 pts/);
+    assert.match(root().querySelector('[role="button"][aria-label*="IV points per 1% spot rise"]').getAttribute("aria-label"), /−1\.50/);
     app.unmount();
 
     const panelFile = await compile(fileURLToPath(new URL("../../../lib/components/SettingsSidePanel.vue", import.meta.url)));

@@ -2,6 +2,7 @@
 import * as d3 from "d3";
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 import { exportChartToPng } from "../../../../lib/export-png.js";
+import { scatterVolDomain } from "../scatter-vol-scale.js";
 const props = defineProps({
   current: Array,
   expiries: { type: Array, default: () => [] },
@@ -152,25 +153,13 @@ function draw() {
   }
   const inRangeRv = point => Number.isFinite(point.iv) && point !== offScaleRv;
   const lineValues = [...ivValues, ...rvPoints.filter(inRangeRv).map(point => point.iv)];
-  if (!linesMode) {
-    const values = trailVols.value;
-    // Fit the middle 90% of historical dots, keeping live IV and in-range RV
-    // in the domain. Use actual ranks so interpolation cannot pull in a spike.
-    if (values.length >= 3) {
-      const trim = Math.max(1, Math.floor(values.length * 0.05));
-      lineValues.push(values[trim], values[values.length - 1 - trim]);
-    } else if (!lineValues.length) {
-      lineValues.push(...values);
-    }
-  }
   const [lo, hi] = d3.extent(lineValues);
   const plotHeight = plotBottom - margin.top;
   const snapshotPadding = Math.max(0.05, 20 / Math.max(150, plotHeight));
-  const pad = Math.max((hi - lo) * (linesMode ? snapshotPadding : 0.12), 0.015);
-  const extraPadding = linesMode ? 0 : 0.05;
+  const snapshotPad = Math.max((hi - lo) * snapshotPadding, 0.015);
   const y = d3
     .scaleLinear(
-      [Math.max(0, lo * (1 - extraPadding) - pad), hi * (1 + extraPadding) + pad],
+      linesMode ? [Math.max(0, lo - snapshotPad), hi + snapshotPad] : scatterVolDomain(trailVols.value, lineValues),
       [plotBottom, margin.top],
     );
   const [minIv, maxIv] = y.domain();
