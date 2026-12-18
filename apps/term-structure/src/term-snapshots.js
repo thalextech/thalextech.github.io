@@ -37,18 +37,3 @@ export function buildTermSnapshots(history, expiries, asOf, resolution = "daily"
     return points.some(Boolean) ? [{ ts, ageIndex, points, highlightLabel }] : [];
   });
 }
-
-export function buildSpotVolSnapshots(history, expiries, asOf) {
-  if (expiries.length < 2) return [];
-  const snapshots = buildTermSnapshots(history, expiries, asOf, "weekly");
-  return snapshots.flatMap(({ ts, points }) => {
-    const front = points[0];
-    const back = points.at(-1);
-    if (!front || !back) return [];
-    const observed = points.filter(Boolean);
-    const spot = observed.find(point => Number.isFinite(point.spot) && point.spot > 0)?.spot;
-    if (spot === undefined) return [];
-    const ivs = observed.map(point => point.iv);
-    return [{ ts, spot, front, back, lowIv: Math.min(...ivs), highIv: Math.max(...ivs) }];
-  });
-}

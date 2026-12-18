@@ -43,7 +43,6 @@ const expiries = ref([]),
   referenceTime = ref(null);
 const showRealized = ref(false);
 const chartStyle = ref("scatter");
-const spotVolStyle = ref("changes");
 const snapshotResolution = ref("daily");
 const snapshotOptions = SNAPSHOT_RESOLUTIONS.filter(option => option.value !== "monthly");
 const indexBars = shallowRef([]),
@@ -355,17 +354,8 @@ onBeforeUnmount(() => {
             title="Show duration-matched realized volatility from hourly OHLC">RV</button>
         </template>
       </template>
-      <template v-else-if="activeTab === 'spot-vol'">
-        <StyledSelectMenu id="spot-vol-slice" v-model="slice" toolbar label="Slice" :options="SLICES" />
-        <div class="toolbarGroup" role="group" aria-label="Spot Vol chart style">
-          <button type="button" class="segment" :aria-pressed="spotVolStyle === 'changes'"
-            @click="spotVolStyle = 'changes'">24h Changes</button>
-          <button type="button" class="segment" :aria-pressed="spotVolStyle === 'snapshots'"
-            @click="spotVolStyle = 'snapshots'">Snapshots</button>
-          <button type="button" class="segment" :aria-pressed="spotVolStyle === 'scatter'"
-            @click="spotVolStyle = 'scatter'">Scatter</button>
-        </div>
-      </template>
+      <StyledSelectMenu v-else-if="activeTab === 'spot-vol'" id="spot-vol-slice" v-model="slice"
+        toolbar label="Slice" :options="SLICES" />
     </div>
 
     <div id="panel-curve" v-show="activeTab === 'curve'" role="tabpanel" aria-labelledby="tab-curve">
@@ -391,8 +381,7 @@ onBeforeUnmount(() => {
     <div v-if="activeTab === 'spot-vol'" id="panel-spot-vol" role="tabpanel" aria-labelledby="tab-spot-vol">
       <p v-if="error" class="dataStatus" role="alert">{{ error }}</p>
       <SpotVolChart :key="asset" :asset="asset" :history="historicalSeries" :expiries="expiries"
-        :as-of="referenceTime" :slice-label="slice === 'atm' ? 'ATM' : sliceLabel" :loading="fetching"
-        :chart-style="spotVolStyle" />
+        :as-of="referenceTime" :slice-label="slice === 'atm' ? 'ATM' : sliceLabel" :loading="fetching" />
     </div>
     <div v-if="ivRvVisited" id="panel-iv-rv" v-show="activeTab === 'iv-rv'" role="tabpanel" aria-labelledby="tab-iv-rv">
       <IvRvPanel :asset="asset" :active="activeTab === 'iv-rv'" />
