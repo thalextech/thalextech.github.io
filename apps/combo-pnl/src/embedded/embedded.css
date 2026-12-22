@@ -1,0 +1,17 @@
+/* Used only when the app runs inside Thalex. */
+@font-face {
+  font-family: "Space Grotesk Variable";
+  font-weight: 300 700;
+  src: url("./space-grotesk-latin-wght-normal.woff2") format("woff2");
+}
+
+/* !important because the charts set their font inline. */
+html.embedded * {
+  font-family: "Space Grotesk Variable", sans-serif !important;
+}
+
+/* The app has only dark colours. This swaps light and dark and keeps the hues. */
+html.embedded-light {
+  background: black;
+  filter: invert(1) hue-rotate(180deg);
+}

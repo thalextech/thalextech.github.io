@@ -1210,7 +1210,7 @@ onUnmounted(() => {
               class="tradeThalexButton"
               @click="handleThalexClick"
           >
-            Trade on Thalex
+            Use this combo
           </button>
           <a
               v-else-if="thalexUrl"
