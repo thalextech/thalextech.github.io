@@ -369,11 +369,15 @@ const updatePositionQuery = () => {
   window.history.replaceState(window.history.state, "", nextUrl);
 };
 
+// Legs from the URL that could not be loaded.
+const queryError = ref("");
+
 const applyPositionFromQuery = () => {
   const params = new URLSearchParams(window.location.search);
   const queryUnderlying = params.get("underlying");
   const queryExpiration = params.get("expiration");
   const requestedLegs = [];
+  const failedLegs = [];
 
   for (let index = 0; ; index += 1) {
     const instrumentName = params.get(`instruments[${index}][0]`);
@@ -384,9 +388,16 @@ const applyPositionFromQuery = () => {
         (item) => item.instrument_name === instrumentName,
     );
     const signedQty = Number(signedQtyValue);
-    if (!instrument || !Number.isFinite(signedQty) || signedQty === 0) continue;
-    if (queryUnderlying && instrument.underlying !== queryUnderlying) continue;
-    if (queryExpiration && instrument.expiry_date !== queryExpiration) continue;
+    if (
+      !instrument ||
+      !Number.isFinite(signedQty) ||
+      signedQty === 0 ||
+      (queryUnderlying && instrument.underlying !== queryUnderlying) ||
+      (queryExpiration && instrument.expiry_date !== queryExpiration)
+    ) {
+      failedLegs.push(instrumentName);
+      continue;
+    }
 
     requestedLegs.push({
       id: newLegId(),
@@ -400,6 +411,12 @@ const applyPositionFromQuery = () => {
     });
   }
 
+  // Part of a combo is a different position, so load all legs or none.
+  if (failedLegs.length) {
+    queryError.value = `Could not load these legs: ${failedLegs.join(", ")}`;
+    return false;
+  }
+
   if (requestedLegs.length) positionLegs.value = requestedLegs;
   return requestedLegs.length > 0;
 };
@@ -409,7 +426,6 @@ let applyingUrlPosition = false;
 const handleThalexClick = () => {
   if (!isEmbedded || !selectedLegInstruments.value.length) return;
 
-  const firstLeg = selectedLegInstruments.value[0]
   const legs = [];
 
   for (let i = 0; i < selectedLegInstruments.value.length; i++) {
@@ -417,10 +433,8 @@ const handleThalexClick = () => {
     legs.push({ instrument_name: leg.instrumentName, quantity: leg.signedQty });
   }
 
-  window.parent.postMessage(
-      { underlying: firstLeg.underlying, expiration: firstLeg.expiryDate, legs },
-      "*"
-  );
+  // "*" because the parent can be any Thalex environment.
+  window.parent.postMessage({ type: "use_combo", legs }, "*");
 };
 
 const thalexUrl = computed(() => {
@@ -999,6 +1013,7 @@ const scheduleLoad = () => {
 };
 
 watch(positionLegs, () => {
+  queryError.value = "";
   scheduleLoad();
   if (!applyingUrlPosition) updatePositionQuery();
 }, { deep: true });
@@ -1078,7 +1093,7 @@ onMounted(async () => {
     const restoredFromUrl = applyPositionFromQuery();
     applyingUrlPosition = false;
     await loadInitialAnchoredIndexSnapshot();
-    if (!restoredFromUrl) seedDefaultLegs();
+    if (!restoredFromUrl && !queryError.value) seedDefaultLegs();
     // Let the leg watcher schedule before clearing its redundant initial load.
     await nextTick();
     if (loadTimer) {
@@ -1209,6 +1224,7 @@ onUnmounted(() => {
         </div>
       </header>
       <p v-if="hedgeError" class="error" role="alert">{{ hedgeError }}</p>
+      <p v-if="queryError" class="error" role="alert">{{ queryError }}</p>
       <p v-if="!ui.loading && ui.error" class="error" role="alert">{{ ui.error }}</p>
 
       <IndexMarkComboChart
