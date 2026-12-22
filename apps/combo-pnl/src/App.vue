@@ -423,6 +423,11 @@ const applyPositionFromQuery = () => {
 
 let applyingUrlPosition = false;
 
+// "*" because the parent can be any Thalex environment.
+const postToThalex = (message) => {
+  if (isEmbedded) window.parent.postMessage(message, "*");
+};
+
 const handleThalexClick = () => {
   if (!isEmbedded || !selectedLegInstruments.value.length) return;
 
@@ -433,8 +438,7 @@ const handleThalexClick = () => {
     legs.push({ instrument_name: leg.instrumentName, quantity: leg.signedQty });
   }
 
-  // "*" because the parent can be any Thalex environment.
-  window.parent.postMessage({ type: "use_combo", legs }, "*");
+  postToThalex({ type: "use_combo", legs });
 };
 
 const thalexUrl = computed(() => {
@@ -1100,10 +1104,14 @@ onMounted(async () => {
       clearTimeout(loadTimer);
       loadTimer = null;
     }
+    // The position is in place; the chart shows its own loading state.
+    postToThalex({ type: "ready" });
     await loadSeries();
   } catch (error) {
     applyingUrlPosition = false;
     ui.error = error instanceof Error ? error.message : String(error);
+    // Thalex shows the app, so the user sees this error.
+    postToThalex({ type: "ready" });
   } finally {
     ui.loading = false;
   }
