@@ -316,7 +316,8 @@ Run `node scripts/validate-intrabar-hedge.mjs` to compare against minute-monitor
 
 ## Refreshing and publishing market history
 
-From the repository root, run `PYTHON=python apps/backtest/scripts/refresh-and-publish.sh`
+When the locally maintained refresh scripts are available (they are not included
+in the repository), from the repository root run `PYTHON=python apps/backtest/scripts/refresh-and-publish.sh`
 to refresh both BTC and ETH, or add `--push` to commit and push the data to
 `origin/main`. The publishing option requires a clean working tree and the `main`
 branch. It never force-pushes; if the push is rejected, integrate the remote
