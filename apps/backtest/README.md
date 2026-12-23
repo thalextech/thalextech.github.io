@@ -313,3 +313,22 @@ The replay monitors that tape every `hedgeMonitorSeconds` (default 60), freezes 
 The CLI and config also support `hedgeMode: "threshold"`. The inner threshold defaults to 0.05 times the option quantity. The outer tolerance defaults to 0.25 and can be disabled with zero. With timer timing, a monitored return inside the inner band or an outer fill resets the breach clock. With scheduled timing, the threshold is checked at period boundaries anchored to entry. Both execute inner-threshold trades at hourly marks.
 
 Run `node scripts/validate-intrabar-hedge.mjs` to compare against minute-monitored hedges on independent one-second Brownian paths across consecutive hours. Intrabar volatility dynamics and the accuracy of frozen Greeks near expiry require separate validation on market data.
+
+## Refreshing and publishing market history
+
+From the repository root, run `PYTHON=python apps/backtest/scripts/refresh-and-publish.sh`
+to refresh both BTC and ETH, or add `--push` to commit and push the data to
+`origin/main`. The publishing option requires a clean working tree and the `main`
+branch. It never force-pushes; if the push is rejected, integrate the remote
+changes before retrying. Python needs `pandas`, `pyarrow` and `requests`, Node 20+
+and npm are required, and the machine needs access to the public Thalex API and
+GitHub. Set `PYTHON` to an interpreter containing those packages.
+
+The script fetches completed hourly index and option-mark observations for both
+assets, updates the monthly Parquet files in `source-data/thalex`, and rebuilds
+the backtest artifacts plus the term-structure ATM IV/RV artifacts. It fails on
+API errors instead of publishing a known incomplete fetch. Generated JSON is
+ignored by Git. After a push, `.github/workflows/static.yml` builds all apps,
+including their derived history, and deploys the result to GitHub Pages. Check
+that workflow succeeds and verify the live BTC and ETH IV/RV coverage after a
+publish. The script runs when invoked; scheduling it is a separate step.
