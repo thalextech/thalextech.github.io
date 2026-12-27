@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 export type ForecastMode = "history" | "manual";
 
 const LOOKBACK_WINDOWS = [7, 30, 90, 180, 365] as const;
+const LOOKBACK_COMMIT_MS = 120;
 
 const props = defineProps<{
   open: boolean;
@@ -23,22 +24,49 @@ const emit = defineEmits<{
 }>();
 
 const root = ref<HTMLElement | null>(null);
+const draftIndex = ref<number | null>(null);
+const sliding = ref(false);
+let commitTimer = 0;
 const lookbackIndex = computed(() => {
   const index = LOOKBACK_WINDOWS.indexOf(props.lookbackDays as (typeof LOOKBACK_WINDOWS)[number]);
   return index >= 0 ? index : 1;
 });
+const activeIndex = computed(() => draftIndex.value ?? lookbackIndex.value);
+const activeDays = computed(() => LOOKBACK_WINDOWS[activeIndex.value] ?? props.lookbackDays);
 const sliderStyle = computed(() => ({
   "--range-start": "0%",
-  "--range-end": `${100 * lookbackIndex.value / (LOOKBACK_WINDOWS.length - 1)}%`,
+  "--range-end": `${100 * activeIndex.value / (LOOKBACK_WINDOWS.length - 1)}%`,
 }));
 const lookbackLabel = (days: number) => days === 365 ? "Last 1 year" : `Last ${days} days`;
 const tickLabel = (days: number) => days === 365 ? "1y" : `${days}d`;
 const statusNote = computed(() => {
+  if (draftIndex.value !== null && draftIndex.value !== lookbackIndex.value) return "";
   if (props.historyReady) return "";
   return props.historyMessage || "Loading historical estimates…";
 });
 
+function setSliding(next: boolean) {
+  sliding.value = next;
+  document.documentElement.classList.toggle("lookback-sliding", next);
+}
+
+function commitLookback() {
+  window.clearTimeout(commitTimer);
+  commitTimer = 0;
+  const days = LOOKBACK_WINDOWS[draftIndex.value ?? lookbackIndex.value];
+  if (days && days !== props.lookbackDays) emit("update:lookbackDays", days);
+}
+
+function previewLookback(index: number) {
+  if (!Number.isInteger(index) || index < 0 || index >= LOOKBACK_WINDOWS.length) return;
+  draftIndex.value = index;
+  window.clearTimeout(commitTimer);
+  commitTimer = window.setTimeout(commitLookback, LOOKBACK_COMMIT_MS);
+}
+
 function close() {
+  commitLookback();
+  setSliding(false);
   emit("update:open", false);
 }
 
@@ -60,18 +88,46 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 function onSliderInput(event: Event) {
-  const index = Number((event.target as HTMLInputElement).value);
-  const days = LOOKBACK_WINDOWS[index];
-  if (days) emit("update:lookbackDays", days);
+  previewLookback(Number((event.target as HTMLInputElement).value));
 }
+
+function onSliderPointerDown() {
+  setSliding(true);
+}
+
+function onSliderCommit() {
+  commitLookback();
+  setSliding(false);
+}
+
+function onWindowPointerUp() {
+  if (sliding.value) onSliderCommit();
+}
+
+watch(() => props.lookbackDays, (days) => {
+  if (LOOKBACK_WINDOWS[draftIndex.value ?? -1] === days) draftIndex.value = null;
+});
+
+watch(() => props.open, (open) => {
+  if (!open) {
+    commitLookback();
+    setSliding(false);
+  }
+});
 
 onMounted(() => {
   document.addEventListener("pointerdown", onDocumentPointerdown);
   document.addEventListener("keydown", onKeydown);
+  window.addEventListener("pointerup", onWindowPointerUp);
+  window.addEventListener("pointercancel", onWindowPointerUp);
 });
 onUnmounted(() => {
+  window.clearTimeout(commitTimer);
+  setSliding(false);
   document.removeEventListener("pointerdown", onDocumentPointerdown);
   document.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("pointerup", onWindowPointerUp);
+  window.removeEventListener("pointercancel", onWindowPointerUp);
 });
 </script>
 
@@ -101,10 +157,10 @@ onUnmounted(() => {
       </div>
 
       <section class="forecast-panel" :aria-label="mode === 'history' ? 'Historical forecast' : 'Manual forecast'">
-        <div class="lookback" :style="sliderStyle">
+        <div class="lookback" :class="{ 'is-sliding': sliding }" :style="sliderStyle">
           <div class="lookback-head">
             <span>Look back</span>
-            <strong>{{ lookbackLabel(lookbackDays) }}</strong>
+            <strong>{{ lookbackLabel(activeDays) }}</strong>
           </div>
           <div class="periodSlider">
             <input
@@ -112,10 +168,14 @@ onUnmounted(() => {
               min="0"
               :max="LOOKBACK_WINDOWS.length - 1"
               step="1"
-              :value="lookbackIndex"
+              :value="activeIndex"
               aria-label="Lookback window"
-              :aria-valuetext="lookbackLabel(lookbackDays)"
+              :aria-valuetext="lookbackLabel(activeDays)"
               @input="onSliderInput"
+              @pointerdown="onSliderPointerDown"
+              @pointerup="onSliderCommit"
+              @pointercancel="onSliderCommit"
+              @change="onSliderCommit"
             >
           </div>
           <div class="lookback-ticks" aria-hidden="true">
@@ -226,7 +286,20 @@ onUnmounted(() => {
 }
 .lookback { margin-top: 2px; }
 .lookback .periodSlider { margin-top: 8px; }
-.lookback .periodSlider input { pointer-events: auto; }
+.lookback .periodSlider input {
+  pointer-events: auto;
+  cursor: pointer;
+  touch-action: none;
+}
+.lookback .periodSlider input::-webkit-slider-thumb,
+.lookback .periodSlider input::-moz-range-thumb {
+  cursor: pointer;
+}
+.lookback.is-sliding .periodSlider input,
+.lookback.is-sliding .periodSlider input::-webkit-slider-thumb,
+.lookback.is-sliding .periodSlider input::-moz-range-thumb {
+  cursor: grabbing;
+}
 .lookback-ticks {
   display: flex;
   justify-content: space-between;
@@ -249,3 +322,10 @@ onUnmounted(() => {
 </style>
 
 <style scoped src="../../../../lib/components/periodSlider.css"></style>
+
+<style>
+html.lookback-sliding,
+html.lookback-sliding * {
+  cursor: grabbing !important;
+}
+</style>
