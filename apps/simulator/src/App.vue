@@ -2,12 +2,11 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import CopyChartButton from "../../../lib/components/CopyChartButton.vue";
 import { downloadPng } from "../../../lib/export-png.js";
-import MarketAssumptions from "../../../lib/components/MarketAssumptions.vue";
 import { fetchForwardSnapshot } from "../../../lib/market-model/live-curve.js";
 import type { CalibrationProfile, MarketModel } from "../../../lib/market-model/path.js";
 import { requestCalibrationEstimate, type CalibrationEstimate } from "../../../lib/market-model/calibration-estimate.js";
-import SettingsSidePanel from "../../../lib/components/SettingsSidePanel.vue";
 import CloudChart from "./components/CloudChart.vue";
+import SimulationSettingsModal, { type ForecastMode } from "./components/SimulationSettingsModal.vue";
 import PositionEditorDropdown from "../../../lib/components/PositionEditorDropdown.vue";
 import PositionBuilder from "../../../lib/components/PositionBuilder.vue";
 import { formatCombinationTitle } from "../../../lib/combination-title.js";
@@ -47,7 +46,6 @@ const histogramOptions = [
 ] as const;
 const histogramMode = ref<HistogramMode>("payoff");
 const chartOriginY = ref(50);
-const breakEvenCenterY = ref<number | null>(null);
 
 const defaultParams: GBMParams = {
   s0: 95_000,
@@ -588,7 +586,7 @@ const handleSavePng = async ({
 
 const setMuFromChart = (mu: number): void => {
   if (!Number.isFinite(mu)) return;
-  useManualFlatRv();
+  useManualForecast();
   const clamped = clamp(mu, driftBounds.min, driftBounds.max);
   pendingParams.mu = roundTo(clamped, 2);
   applyParams();
@@ -598,7 +596,7 @@ const setVolFromChart = (vol: number): void => {
   if (!Number.isFinite(vol)) return;
   // Preserve quote precision so setting VRP to zero gives RV = IV.
   const next = clamp(vol, volBounds.min, volBounds.max);
-  useManualFlatRv();
+  useManualForecast();
   if (
     Math.abs(pendingParams.vol - next) < 1e-9 &&
     Math.abs(appliedParams.vol - next) < 1e-9
@@ -610,10 +608,10 @@ const setVolFromChart = (vol: number): void => {
   applyParams();
 };
 
-function useManualFlatRv() {
+function useManualForecast() {
   useHistoricalEstimates.value = false;
-  if (marketSettings.value.shape !== "flat" || marketSettings.value.profile || marketSettings.value.rv !== appliedParams.vol) {
-    marketSettings.value = { ...marketSettings.value, shape: "flat", profile: null, rv: appliedParams.vol };
+  if (marketSettings.value.shape !== "flat" || marketSettings.value.rv !== appliedParams.vol) {
+    marketSettings.value = { ...marketSettings.value, shape: "flat", rv: appliedParams.vol };
   }
 }
 
@@ -637,6 +635,10 @@ const guideMuPercent = computed(() =>
 const guideVolPercent = computed(() =>
   ((guideVol.value ?? pendingParams.vol) * 100).toFixed(2),
 );
+const formatMoment = (value: number | null | undefined) =>
+  value == null || !Number.isFinite(value) ? "" : value.toFixed(2);
+const lookbackSkew = computed(() => formatMoment(calibration.value.estimate?.moments?.skew));
+const lookbackKurtosis = computed(() => formatMoment(calibration.value.estimate?.moments?.kurtosis));
 const clampInt = (value: number, min: number, max: number): number =>
   Math.min(max, Math.max(min, Math.round(value)));
 const simTimeSteps = ref(
@@ -1096,45 +1098,99 @@ type UnderlyingValue = (typeof UNDERLYING_OPTIONS)[number]["value"];
 
 const underlying = ref<UnderlyingValue>("BTCUSD");
 const asset = computed(() => underlying.value.slice(0, 3));
+const LOOKBACK_WINDOWS = [7, 30, 90, 180, 365] as const;
+const settingsOpen = ref(false);
 const calibration = shallowRef<CalibrationEstimate>({ loading: true, estimate: null, message: "" });
-watch([asset, () => marketSettings.value.lookbackDays ?? 30], ([asset, lookbackDays], _, onCleanup) => {
-  onCleanup(requestCalibrationEstimate({ asset, lookbackDays }, value => { calibration.value = value; }));
+const calibrationCache = new Map<string, CalibrationProfile>();
+const lookbackPhrase = (days: number) => days === 365 ? "last 1 year" : `last ${days} days`;
+const forecastMode = computed<ForecastMode>(() => useHistoricalEstimates.value ? "history" : "manual");
+const settingsTriggerLabel = computed(() => {
+  const window = lookbackPhrase(marketSettings.value.lookbackDays ?? 30);
+  return forecastMode.value === "history"
+    ? `The ${window} simulated forward`
+    : `Manual forecast, ${window} distribution`;
+});
+
+function publishCalibration(assetName: string, lookbackDays: number, value: CalibrationEstimate) {
+  if (value.estimate) calibrationCache.set(`${assetName}-${lookbackDays}`, value.estimate);
+  calibration.value = value;
+}
+
+watch([asset, () => marketSettings.value.lookbackDays ?? 30], ([assetName, lookbackDays], _, onCleanup) => {
+  const cached = calibrationCache.get(`${assetName}-${lookbackDays}`);
+  if (cached) {
+    calibration.value = { loading: false, estimate: cached, message: cached.status === "ready" ? "" : cached.message };
+    return;
+  }
+  onCleanup(requestCalibrationEstimate({ asset: assetName, lookbackDays }, value => {
+    publishCalibration(assetName, lookbackDays, value);
+  }));
 }, { immediate: true });
 
-function applyHistoricalEstimate(profile: CalibrationProfile) {
+watch(asset, (assetName, _, onCleanup) => {
+  const stops = LOOKBACK_WINDOWS.map(lookbackDays => {
+    const key = `${assetName}-${lookbackDays}`;
+    if (calibrationCache.has(key)) return () => {};
+    return requestCalibrationEstimate({ asset: assetName, lookbackDays }, value => {
+      if (value.estimate) calibrationCache.set(key, value.estimate);
+    });
+  });
+  onCleanup(() => { for (const stop of stops) stop(); });
+}, { immediate: true });
+
+function applyLookbackDistribution(profile: CalibrationProfile, applyDriftVol: boolean) {
   if (profile.status === "unavailable" || profile.rv == null) return;
-  const dynamics = profile.status === "rv-only" ? "constant" : marketSettings.value.dynamics;
-  marketSettings.value = { ...marketSettings.value, profile, rv: profile.rv, dynamics };
-  if (profile.annualDrift != null) {
+  const dynamics = profile.status === "ready" ? "stochastic" : "constant";
+  marketSettings.value = {
+    ...marketSettings.value,
+    shape: "flat",
+    profile,
+    dynamics,
+    rv: applyDriftVol ? profile.rv : marketSettings.value.rv,
+  };
+  if (applyDriftVol && profile.annualDrift != null) {
     pendingParams.mu = profile.annualDrift;
     appliedParams.mu = profile.annualDrift;
   }
 }
 
-function updateMarketSettings(next: MarketModel) {
-  const previous = marketSettings.value;
-  marketSettings.value = next;
-  if (next.profile && next.profile !== previous.profile) {
-    useHistoricalEstimates.value = true;
-    applyHistoricalEstimate(next.profile);
-  } else if (next.lookbackDays !== previous.lookbackDays) {
-    marketSettings.value.profile = null;
-  } else if (next.rv !== previous.rv || (!next.profile && previous.profile)) {
-    useHistoricalEstimates.value = false;
-    marketSettings.value.profile = null;
-  }
+function applyHistoricalEstimate(profile: CalibrationProfile) {
+  applyLookbackDistribution(profile, true);
 }
 
 watch(calibration, ({ loading, estimate }) => {
-  if (!useHistoricalEstimates.value || loading) return;
+  if (loading) return;
   if (estimate && estimate.status !== "unavailable") {
-    applyHistoricalEstimate(estimate);
-  } else {
-    marketSettings.value = { ...marketSettings.value, profile: null, rv: defaultParams.vol };
+    applyLookbackDistribution(estimate, useHistoricalEstimates.value);
+    return;
+  }
+  marketSettings.value = {
+    ...marketSettings.value,
+    shape: "flat",
+    profile: null,
+    dynamics: "constant",
+    rv: useHistoricalEstimates.value ? defaultParams.vol : marketSettings.value.rv,
+  };
+  if (useHistoricalEstimates.value) {
     pendingParams.mu = defaultParams.mu;
     appliedParams.mu = defaultParams.mu;
   }
 });
+
+function setForecastMode(mode: ForecastMode) {
+  if (mode === "history") {
+    useHistoricalEstimates.value = true;
+    const estimate = calibration.value.estimate;
+    if (estimate && estimate.status !== "unavailable") applyHistoricalEstimate(estimate);
+    return;
+  }
+  useManualForecast();
+}
+
+function setLookbackDays(days: number) {
+  if (!LOOKBACK_WINDOWS.includes(days as (typeof LOOKBACK_WINDOWS)[number])) return;
+  marketSettings.value = { ...marketSettings.value, lookbackDays: days, profile: null };
+}
 
 // Keep the default displayed move at 5/10 points when quotes set the horizon.
 // A user-selected vol-of-vol continues to use its own model parameter.
@@ -1345,7 +1401,7 @@ watch(() => [marketSettings.value.shape, instruments.value.length, underlying.va
 onUnmounted(() => forwardController?.abort());
 
 const strategySimulationReady = computed(() => {
-  if (useHistoricalEstimates.value && calibration.value.loading) return false;
+  if (calibration.value.loading) return false;
   if (marketSettings.value.shape === "forward" && !forwardSnapshot.value) return false;
   if (!defaultTradeInitialized.value) return false;
   if (optionLegs.value.length > 0 && instruments.value.length === 0) {
@@ -1564,7 +1620,6 @@ watch(
 </script>
 
 <template>
-  <div class="settings-workspace">
   <main class="app-main">
     <header class="top-bar">
       <div class="top-bar-content">
@@ -1596,111 +1651,6 @@ watch(
             :indexFetchedAt="activeIndexSnapshot?.fetchedAt ?? null"
           />
         </PositionEditorDropdown>
-        <div class="strategy-configure">
-          <SettingsSidePanel target="#simulator-settings-dock" title="Simulation settings">
-            <div class="simulator-settings">
-              <MarketAssumptions :model-value="marketSettings" @update:model-value="updateMarketSettings" :asset="asset" :calibration="calibration" :forward-available="true" :show-heading="false" :manual-defaults="effectiveMarketModel.manual" compact>
-                <template v-if="marketSettings.shape === 'forward'">
-                  <div class="forward-curve-settings">
-                    <span v-if="forwardSnapshot" :title="new Date(forwardSnapshot.asOf * 1000).toISOString()">{{ forwardSnapshot.nodes.length }} live expiries</span>
-                    <button class="market-action" type="button" :disabled="forwardLoading" @click="refreshForwardCurve">{{ forwardLoading ? 'Loading live curve…' : 'Refresh live curve' }}</button>
-                  </div>
-                  <p v-if="forwardError" role="alert">{{ forwardError }}</p>
-                </template>
-              </MarketAssumptions>
-              <section class="display-settings">
-                <h3>Simulation and display</h3>
-                <div class="settings-fields">
-                  <label>
-                    Simulated paths
-                    <input
-                      type="text"
-                      inputmode="numeric"
-                      autocomplete="off"
-                      :title="SETTINGS_TOOLTIPS.rows"
-                      :aria-description="SETTINGS_TOOLTIPS.rows"
-                      :value="settingsFieldValue('rows', appliedParams.rows)"
-                      @focus="beginSettingsFieldEdit('rows', $event)"
-                      @input="updateSettingsFieldDraft('rows', ($event.target as HTMLInputElement).value)"
-                      @blur="commitSettingsField('rows', applyRowsValue)"
-                      @keydown.enter="onSettingsFieldEnter"
-                    />
-                  </label>
-                  <label>
-                    Time steps
-                    <input
-                      type="text"
-                      inputmode="numeric"
-                      autocomplete="off"
-                      spellcheck="false"
-                      :title="SETTINGS_TOOLTIPS.timeSteps"
-                      :aria-description="SETTINGS_TOOLTIPS.timeSteps"
-                      :value="settingsFieldValue('timeSteps', simTimeSteps)"
-                      @focus="beginSettingsFieldEdit('timeSteps', $event)"
-                      @input="updateSettingsFieldDraft('timeSteps', ($event.target as HTMLInputElement).value)"
-                      @blur="commitSettingsField('timeSteps', setSimTimeSteps)"
-                      @keydown.enter="onSettingsFieldEnter"
-                    />
-                  </label>
-                  <label>
-                    Paths drawn
-                    <input
-                      type="text"
-                      inputmode="numeric"
-                      autocomplete="off"
-                      spellcheck="false"
-                      :title="SETTINGS_TOOLTIPS.pathLimit"
-                      :aria-description="SETTINGS_TOOLTIPS.pathLimit"
-                      :value="settingsFieldValue('pathLimit', cloudPathLimit)"
-                      @focus="beginSettingsFieldEdit('pathLimit', $event)"
-                      @input="updateSettingsFieldDraft('pathLimit', ($event.target as HTMLInputElement).value)"
-                      @blur="commitSettingsField('pathLimit', setCloudPathLimit)"
-                      @keydown.enter="onSettingsFieldEnter"
-                    />
-                  </label>
-                  <label>
-                    Histogram bins <span class="settings-unit">×</span>
-                    <input
-                      type="text"
-                      inputmode="decimal"
-                      autocomplete="off"
-                      spellcheck="false"
-                      :title="SETTINGS_TOOLTIPS.binsMultiplier"
-                      :aria-description="SETTINGS_TOOLTIPS.binsMultiplier"
-                      :value="settingsFieldValue('binsMultiplier', histBinsMultiplier)"
-                      @focus="beginSettingsFieldEdit('binsMultiplier', $event)"
-                      @input="updateSettingsFieldDraft('binsMultiplier', ($event.target as HTMLInputElement).value)"
-                      @blur="commitSettingsField('binsMultiplier', setHistBinsMultiplier)"
-                      @keydown.enter="onSettingsFieldEnter"
-                    />
-                  </label>
-                </div>
-                <div class="price-scale-setting">
-                  <span>Price scale</span>
-                  <div class="toolbar-asset-switch price-scale-choices" role="group" aria-label="Price scale">
-                    <button
-                      v-for="mode in (['linear', 'log'] as const)"
-                      :key="mode"
-                      type="button"
-                      class="toolbarOption"
-                      :class="{ active: priceScaleMode === mode }"
-                      :aria-pressed="priceScaleMode === mode"
-                      :title="mode === 'log' ? 'Equal percentage moves take equal vertical space' : 'Equal dollar moves take equal vertical space'"
-                      @click="priceScaleMode = mode"
-                    >{{ mode === 'log' ? 'Log' : 'Linear' }}</button>
-                  </div>
-                </div>
-              </section>
-              <details class="advanced-settings">
-                <summary>Advanced</summary>
-                <div class="advanced-actions">
-                  <button class="market-action" type="button" @click="resetPathModel">Reset path model</button>
-                  <button class="market-action" type="button" @click="exportScenario">Export scenario settings</button>
-                </div>
-              </details>
-            </div>
-          </SettingsSidePanel>
-        </div>
         <div class="chart-export-actions">
           <button
             class="chart-export-button"
@@ -1733,6 +1683,19 @@ watch(
     <div ref="workspaceRef" class="workspace-container">
       <div class="simulation-main" :style="strategyChartLayout">
         <div class="simulation-frame">
+          <SimulationSettingsModal
+            :open="settingsOpen"
+            :label="settingsTriggerLabel"
+            :mode="forecastMode"
+            :lookback-days="marketSettings.lookbackDays ?? 30"
+            :skew="lookbackSkew"
+            :kurtosis="lookbackKurtosis"
+            :history-ready="!!calibration.estimate && calibration.estimate.status !== 'unavailable'"
+            :history-message="calibration.message"
+            @update:open="settingsOpen = $event"
+            @update:mode="setForecastMode"
+            @update:lookback-days="setLookbackDays"
+          />
           <div class="histogram-switch" role="group" aria-label="Distribution view">
             <button
               v-for="option in histogramOptions"
@@ -1826,12 +1789,11 @@ watch(
               @set-vol="setVolFromChart"
               @guide-update="updateGuide"
               @origin-y="chartOriginY = $event"
-              @break-even-center-y="breakEvenCenterY = $event"
               @simulation-start="strategyRunning = true; strategyError = ''"
               @simulation-error="strategyError = $event; strategyRunning = false"
               @stats-update="strategyStats = $event; strategyRunning = false"
             />
-            <div v-else-if="useHistoricalEstimates && calibration.loading" class="strategy-chart-loading" role="status">
+            <div v-else-if="calibration.loading" class="strategy-chart-loading" role="status">
               Loading historical estimates…
             </div>
             <div v-else class="strategy-chart-loading">
@@ -1842,7 +1804,7 @@ watch(
           <div
             v-if="strategyStatsRow"
             class="headline-metrics-rail"
-            :style="{ '--metrics-center-y': `${breakEvenCenterY ?? 50}%` }"
+            :style="{ '--metrics-center-y': `${chartOriginY}%` }"
           >
             <dl class="headline-metrics" aria-label="Strategy outcome summary">
               <div class="headline-metric">
@@ -1879,8 +1841,6 @@ watch(
       </div>
     </div>
   </main>
-  <div id="simulator-settings-dock" class="settings-dock"></div>
-  </div>
 </template>
 
 <style scoped>
@@ -1951,10 +1911,6 @@ watch(
   background: none;
   cursor: pointer;
   box-shadow: none;
-}
-
-.strategy-configure {
-  flex: none;
 }
 
 .top-bar {
@@ -2105,6 +2061,16 @@ watch(
 
 .chart-time-axis li:last-child {
   color: #e8eaed;
+}
+
+.forecast-switch,
+.simulation-frame :deep(.forecast-switch) {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: start;
+  width: var(--time-axis-width);
+  margin-left: var(--chart-content-left);
+  z-index: 4;
 }
 
 .histogram-switch {
@@ -2300,35 +2266,51 @@ watch(
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  height: 34px;
-  padding: 0 10px;
-  border: 1px solid #2b2d32;
-  border-radius: 6px;
-  background: #1b1c20;
+  height: 22px;
+  padding: 0 1px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
   color: #f1f2f5;
   font: inherit;
   font-size: 12px;
 }
 
 .settings-fields input, .simulator-settings :deep(.market-fields input) {
-  text-align: left;
+  text-align: right;
   font-variant-numeric: tabular-nums;
+  appearance: textfield;
 }
 
 .settings-fields input { margin-top: 5px; }
 
+.settings-fields input::-webkit-inner-spin-button,
+.settings-fields input::-webkit-outer-spin-button,
+.simulator-settings :deep(.market-fields input::-webkit-inner-spin-button),
+.simulator-settings :deep(.market-fields input::-webkit-outer-spin-button) {
+  margin: 0;
+  appearance: none;
+}
+
 .settings-fields input:hover,
 .simulator-settings :deep(.market-fields input:hover),
 .simulator-settings :deep(.market-fields .styledSelectTrigger:hover) {
-  background: #202126;
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
 }
 
 .settings-fields input:focus-visible,
 .simulator-settings :deep(.market-fields input:focus-visible),
 .simulator-settings :deep(.market-fields .styledSelectTrigger:focus-visible),
 .simulator-settings :deep(.market-fields .styledSelectTrigger[aria-expanded="true"]) {
-  border-color: #777d86;
+  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
   outline: none;
+}
+
+.simulator-settings :deep(.market-fields .styledSelectTrigger) {
+  justify-content: space-between;
+  padding-inline: 0;
 }
 
 .display-settings, .advanced-settings {
@@ -2368,10 +2350,7 @@ watch(
 
 .market-action:hover:not(:disabled) { color: #fff; text-decoration: underline; }
 .market-action:disabled { opacity: 0.6; cursor: default; }
-.advanced-settings summary { width: fit-content; color: #a4a8af; cursor: pointer; }
-.advanced-settings summary:hover { color: #f1f2f5; }
-.advanced-actions { display: none; }
-.advanced-settings[open] .advanced-actions { display: grid; justify-items: start; gap: 5px; margin-top: 8px; }
+.advanced-actions { display: grid; justify-items: start; gap: 5px; margin-top: 8px; }
 
 
 .chart-section {
@@ -2426,8 +2405,8 @@ watch(
   .simulation-frame {
     max-width: none;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto var(--distribution-row-height) auto var(--timeline-row-height) auto;
-    grid-template-areas: "inputs" "distributions" "chart" "timeline" "outcomes";
+    grid-template-rows: auto auto var(--distribution-row-height) auto var(--timeline-row-height) auto;
+    grid-template-areas: "inputs" "forecast" "distributions" "chart" "timeline" "outcomes";
     row-gap: 12px;
     margin-top: 16px;
   }
@@ -2439,6 +2418,15 @@ watch(
   .chart-inputs > * {
     position: static;
     transform: none;
+  }
+
+  .forecast-switch,
+  .simulation-frame :deep(.forecast-switch) {
+    grid-area: forecast;
+    grid-column: auto;
+    grid-row: auto;
+    width: 100%;
+    margin-left: 0;
   }
 
   .histogram-switch {

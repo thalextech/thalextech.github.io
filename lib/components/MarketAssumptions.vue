@@ -25,7 +25,7 @@ const dynamicsOptions = [
   { value: "stochastic", label: "Stochastic variance" },
   { value: "jumps", label: "Stochastic variance + jumps" },
 ];
-const lookbackOptions = [30, 90, 180, 365].map(days => ({ value: days, label: `${days} days` }));
+const lookbackOptions = [7, 30, 90, 180, 365].map(days => ({ value: days, label: days === 365 ? "1 year" : `${days} days` }));
 function update(key, value) { emit("update:modelValue", { ...settings.value, [key]: value }); }
 function applyEstimate() {
   if (!estimate.value || estimate.value.status === "unavailable") return;
